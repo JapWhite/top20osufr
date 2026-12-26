@@ -40,10 +40,11 @@ import { formatDate, formatNumber } from '@/lib/format'
 import { tierColor } from '@/lib/tier-color'
 import { cn } from '@/lib/utils'
 
-type Placements = Record<number, number[]>
+type Placements = Record<number, (number | null)[]>
 
 const tierDropId = (points: number) => `tier:${points}`
 const PLACED_PREFIX = 'placed:'
+const SLOT_PREFIX = 'slot:'
 const SAVE_DELAY_MS = 600
 
 const ballotKey = (entries: BallotEntry[]) =>
@@ -57,7 +58,6 @@ interface PlaceOption {
   points: number
   playerId: number | undefined
   name: string | null
-  firstFree: boolean
 }
 
 interface PlacedData {
@@ -77,7 +77,11 @@ const collisionDetection: CollisionDetection = (args) => {
   const onPlayer = hits.filter((hit) =>
     String(hit.id).startsWith(PLACED_PREFIX),
   )
-  return onPlayer.length > 0 ? onPlayer : hits.filter((hit) => hit.id !== self)
+  if (onPlayer.length > 0) {
+    return onPlayer
+  }
+  const onSlot = hits.filter((hit) => String(hit.id).startsWith(SLOT_PREFIX))
+  return onSlot.length > 0 ? onSlot : hits.filter((hit) => hit.id !== self)
 }
 
 export function VotePage() {
@@ -169,7 +173,10 @@ function BallotEditor({
   const [placements, setPlacements] = useState<Placements>(() =>
     initialPlacements(tiers, existing, placedPlayers),
   )
-  const [picking, setPicking] = useState<PointTier | null>(null)
+  const [picking, setPicking] = useState<{
+    tier: PointTier
+    place: number
+  } | null>(null)
   const [dragged, setDragged] = useState<Player | null>(null)
   const [notice, setNotice] = useState('')
   const pendingFocus = useRef<string | null>(null)
@@ -191,10 +198,9 @@ function BallotEditor({
   )
 
   const entries: BallotEntry[] = tiers.flatMap((tier) =>
-    placements[tier.points].map((playerId) => ({
-      playerId,
-      points: tier.points,
-    })),
+    placements[tier.points]
+      .filter((id) => id !== null)
+      .map((playerId) => ({ playerId, points: tier.points })),
   )
   const totalSlots = tiers.reduce((sum, tier) => sum + tier.slots, 0)
   const missing = totalSlots - entries.length
@@ -230,27 +236,23 @@ function BallotEditor({
     setPlacements((current) => {
       const next: Placements = {}
       for (const tier of tiers) {
-        next[tier.points] = current[tier.points].filter((id) => id !== playerId)
-      }
-      if (to !== null) {
-        next[to] = [...next[to], playerId]
+        const first = firstPlaces.get(tier.points) ?? 1
+        next[tier.points] = current[tier.points].map((id, index) => {
+          if (first + index === to) {
+            return playerId
+          }
+          return id === playerId ? null : id
+        })
       }
       return next
     })
   }
 
-  function isFull(points: number) {
-    const tier = tiers.find((t) => t.points === points)
-    return !tier || placements[points].length >= tier.slots
-  }
-
   function pick(player: Player) {
-    const tier = picking
-    if (!tier || isFull(tier.points)) {
+    if (!picking) {
       return
     }
-    const place =
-      (firstPlaces.get(tier.points) ?? 1) + placements[tier.points].length
+    const { place } = picking
     const next = places.find(
       (option) => option.name === null && option.place !== place,
     )
@@ -259,7 +261,7 @@ function BallotEditor({
       : `place-${player.id}`
     setNotice(`${player.username} placé en #${place}.`)
     setPlacedKnown((current) => new Map(current).set(player.id, player))
-    move(player.id, tier.points)
+    move(player.id, place)
     setPicking(null)
   }
 
@@ -267,44 +269,36 @@ function BallotEditor({
     return placedKnown.get(playerId)?.username ?? 'Joueur'
   }
 
-  function remove(playerId: number, points: number) {
-    pendingFocus.current = `slot-${
-      (firstPlaces.get(points) ?? 1) + placements[points].length - 1
-    }`
+  function remove(playerId: number) {
+    const current = places.find((option) => option.playerId === playerId)
+    pendingFocus.current = `slot-${current?.place}`
     setNotice(`${nameOf(playerId)} retiré.`)
     move(playerId, null)
   }
 
   const places: PlaceOption[] = tiers.flatMap((tier) =>
-    Array.from({ length: tier.slots }, (_, index) => {
-      const id = placements[tier.points][index]
-      return {
-        place: (firstPlaces.get(tier.points) ?? 1) + index,
-        points: tier.points,
-        playerId: id,
-        name: id === undefined ? null : nameOf(id),
-        firstFree: index === placements[tier.points].length,
-      }
-    }),
+    placements[tier.points].map((id, index) => ({
+      place: (firstPlaces.get(tier.points) ?? 1) + index,
+      points: tier.points,
+      playerId: id ?? undefined,
+      name: id === null ? null : nameOf(id),
+    })),
   )
 
-  function moveToPlace(playerId: number, from: number, place: number) {
+  function moveToPlace(playerId: number, place: number) {
     const target = places.find((option) => option.place === place)
     if (!target) {
       return
     }
     pendingFocus.current = `place-${playerId}`
     if (target.playerId !== undefined) {
-      dropOnPlayer(
-        { playerId, from },
-        { playerId: target.playerId, points: target.points },
-      )
+      swap(playerId, target.playerId)
       setNotice(
         `${nameOf(playerId)} et ${nameOf(target.playerId)} ont échangé leurs places.`,
       )
-    } else if (target.points !== from) {
-      move(playerId, target.points)
-      setNotice(`${nameOf(playerId)} déplacé à ${target.points} points.`)
+    } else {
+      move(playerId, place)
+      setNotice(`${nameOf(playerId)} déplacé en #${place}.`)
     }
   }
 
@@ -313,21 +307,17 @@ function BallotEditor({
     setDragged(placedKnown.get(data.playerId) ?? null)
   }
 
-  function dropOnPlayer(data: DragData, target: PlacedData) {
-    if (target.playerId === data.playerId) {
-      return
-    }
+  function swap(first: number, second: number) {
     setPlacements((current) => {
-      const next: Placements = { ...current }
-      next[target.points] = current[target.points].map((id) =>
-        id === target.playerId ? data.playerId : id,
-      )
-      const from = data.from
-      next[from] = next[from].map((id, index) =>
-        id === data.playerId && current[from][index] === data.playerId
-          ? target.playerId
-          : id,
-      )
+      const next: Placements = {}
+      for (const tier of tiers) {
+        next[tier.points] = current[tier.points].map((id) => {
+          if (id === first) {
+            return second
+          }
+          return id === second ? first : id
+        })
+      }
       return next
     })
   }
@@ -335,34 +325,32 @@ function BallotEditor({
   function onDragEnd(event: DragEndEvent) {
     setDragged(null)
     const data = event.active.data.current as DragData
-    const overId = event.over?.id
-    if (!overId) {
+    const overId = String(event.over?.id ?? '')
+    if (overId.startsWith(PLACED_PREFIX)) {
+      swap(data.playerId, (event.over!.data.current as PlacedData).playerId)
       return
     }
-    if (String(overId).startsWith(PLACED_PREFIX)) {
-      dropOnPlayer(data, event.over?.data.current as PlacedData)
+    if (overId.startsWith(SLOT_PREFIX)) {
+      move(data.playerId, Number(overId.slice(SLOT_PREFIX.length)))
       return
     }
-    const points = Number(String(overId).slice('tier:'.length))
+    if (!overId.startsWith('tier:')) {
+      return
+    }
+    const points = Number(overId.slice('tier:'.length))
     if (points === data.from) {
       return
     }
-    if (!isFull(points)) {
-      move(data.playerId, points)
+    const inTier = places.filter((option) => option.points === points)
+    const free = inTier.find((option) => option.playerId === undefined)
+    if (free) {
+      move(data.playerId, free.place)
       return
     }
-    const from = data.from
-    setPlacements((current) => {
-      const target = current[points]
-      const swapped = target[target.length - 1]
-      return {
-        ...current,
-        [points]: [...target.slice(0, -1), data.playerId],
-        [from]: current[from].map((id) =>
-          id === data.playerId ? swapped : id,
-        ),
-      }
-    })
+    const last = inTier[inTier.length - 1]?.playerId
+    if (last !== undefined) {
+      swap(data.playerId, last)
+    }
   }
 
   return (
@@ -418,14 +406,14 @@ function BallotEditor({
                 tier={tier}
                 color={tierColor(index, tiers.length)}
                 firstPlace={firstPlaces.get(tier.points) ?? 1}
-                players={placements[tier.points]
-                  .map((id) => placedKnown.get(id))
-                  .filter((p): p is Player => p !== undefined)}
+                players={placements[tier.points].map((id) =>
+                  id === null ? null : (placedKnown.get(id) ?? null),
+                )}
                 places={places}
                 locked={closed}
-                onPick={() => setPicking(tier)}
+                onPick={(place) => setPicking({ tier, place })}
                 onMove={moveToPlace}
-                onRemove={(playerId) => remove(playerId, tier.points)}
+                onRemove={remove}
               />
             </li>
           ))}
@@ -461,8 +449,8 @@ function BallotEditor({
       {picking && !closed && (
         <PlayerPicker
           title={`Choisir un joueur pour ${tierLabel(
-            firstPlaces.get(picking.points) ?? 1,
-            picking.slots,
+            firstPlaces.get(picking.tier.points) ?? 1,
+            picking.tier.slots,
           )}`}
           places={places}
           onPick={pick}
@@ -536,14 +524,14 @@ function TierZone({
   tier: PointTier
   color: string
   firstPlace: number
-  players: Player[]
+  players: (Player | null)[]
   places: PlaceOption[]
   locked: boolean
-  onPick: () => void
-  onMove: (playerId: number, from: number, place: number) => void
+  onPick: (place: number) => void
+  onMove: (playerId: number, place: number) => void
   onRemove: (playerId: number) => void
 }) {
-  const full = players.length >= tier.slots
+  const full = players.every((player) => player !== null)
   return (
     <DropZone
       id={tierDropId(tier.points)}
@@ -562,47 +550,55 @@ function TierZone({
         </span>
       </h2>
       <div className="grid min-w-0 flex-1 grid-cols-[repeat(auto-fill,minmax(min(100%,15rem),1fr))] gap-1.5">
-        {players.map((player, index) => (
-          <DraggablePlayer
-            key={player.id}
-            player={player}
-            from={tier.points}
-            disabled={locked}
-          >
-            <PlayerChip
-              player={player}
-              place={firstPlace + index}
-              places={places}
-              locked={locked}
-              onMove={(place) => onMove(player.id, tier.points, place)}
-              onRemove={locked ? undefined : () => onRemove(player.id)}
-            />
-          </DraggablePlayer>
-        ))}
-        {Array.from({ length: tier.slots - players.length }, (_, i) => {
-          const place = firstPlace + players.length + i
+        {players.map((player, index) => {
+          const place = firstPlace + index
+          if (player) {
+            return (
+              <DraggablePlayer
+                key={player.id}
+                player={player}
+                from={tier.points}
+                disabled={locked}
+              >
+                <PlayerChip
+                  player={player}
+                  place={place}
+                  places={places}
+                  locked={locked}
+                  onMove={(to) => onMove(player.id, to)}
+                  onRemove={locked ? undefined : () => onRemove(player.id)}
+                />
+              </DraggablePlayer>
+            )
+          }
           const slot =
-            'flex h-11 items-center gap-2 rounded-field border border-dashed border-ink-3/60 px-3 text-sm'
+            'flex h-11 w-full items-center gap-2 rounded-field border border-dashed border-ink-3/60 px-3 text-sm'
           return locked ? (
-            <div key={place} className={cn(slot, 'text-ink-3')}>
+            <div key={`slot-${place}`} className={cn(slot, 'text-ink-3')}>
               <span className="font-bold">#{place}</span>
               Place libre
             </div>
           ) : (
-            <button
-              key={place}
-              type="button"
-              id={`slot-${place}`}
-              onClick={onPick}
-              className={cn(
-                slot,
-                'cursor-pointer text-ink-2 transition-colors hover:border-primary hover:bg-paper-3 hover:text-ink',
-              )}
+            <DropZone
+              key={`slot-${place}`}
+              id={`${SLOT_PREFIX}${place}`}
+              className="rounded-field"
+              activeClassName="outline-2 outline-offset-1 outline-signal"
             >
-              <span className="font-bold">#{place}</span>
-              <span className="flex-1 text-left">Choisir un joueur</span>
-              <PlusIcon aria-hidden weight="bold" />
-            </button>
+              <button
+                type="button"
+                id={`slot-${place}`}
+                onClick={() => onPick(place)}
+                className={cn(
+                  slot,
+                  'cursor-pointer text-ink-2 transition-colors hover:border-primary hover:bg-paper-3 hover:text-ink',
+                )}
+              >
+                <span className="font-bold">#{place}</span>
+                <span className="flex-1 text-left">Choisir un joueur</span>
+                <PlusIcon aria-hidden weight="bold" />
+              </button>
+            </DropZone>
           )
         })}
       </div>
@@ -846,11 +842,7 @@ function PlayerChip({
             {...keepFromDrag}
           >
             {places.map((option) => (
-              <option
-                key={option.place}
-                value={option.place}
-                disabled={option.name === null && !option.firstFree}
-              >
+              <option key={option.place} value={option.place}>
                 #{option.place}
                 {option.place !== place &&
                   option.name !== null &&
@@ -892,13 +884,16 @@ function initialPlacements(
   const votableIds = new Set(votable.map((player) => player.id))
   const placements: Placements = {}
   for (const tier of tiers) {
-    placements[tier.points] = (existing?.entries ?? [])
+    const saved = (existing?.entries ?? [])
       .filter(
         (entry) =>
           entry.points === tier.points && votableIds.has(entry.playerId),
       )
       .map((entry) => entry.playerId)
-      .slice(0, tier.slots)
+    placements[tier.points] = Array.from(
+      { length: tier.slots },
+      (_, index) => saved[index] ?? null,
+    )
   }
   return placements
 }
